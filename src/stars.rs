@@ -1,10 +1,18 @@
 //! GitHub stars for the wgctui repository, shown in the header's upper-right corner.
 //!
-//! This is wgctui's only network access. A background thread fetches the count once at startup
-//! using the system `curl`; it never blocks the interface, and the result is cached for one hour.
+//! This is wgctui's only network access. A background thread fetches the count at startup, only
+//! when the cache is stale, using the system `curl`; it never blocks the interface.
+//!
+//! The count is read from the public repository page (`github.com/<repo>`), which does NOT use
+//! the REST API's quota (60 requests/hour per IP when unauthenticated, shared by everyone behind
+//! the same NAT/VPN, and also with other tools such as the Spicetify installer). The API is only a
+//! last resort when the page cannot be parsed.
+//!
+//! To avoid hammering GitHub: a successful result is trusted for `CACHE_TTL`, and after a failed
+//! attempt no new request is made for `RETRY_AFTER`, so repeated launches never retry in a loop.
+//!
 //! It can be disabled using the `GitHub stars` option (OPTIONS → General) or `show_stars = off`
-//! in `/etc/wgctui.conf`. If the API request fails (for example, due to rate limiting), the
-//! public repository page is tried instead. If both requests fail, the header shows a dash.
+//! in `/etc/wgctui.conf`. If everything fails, the header shows a dash.
 //!
 //! The program always runs as root, so the cache lives in /var/cache and does not depend on
 //! the HOME directory inherited by sudo.
@@ -20,9 +28,11 @@ use std::{
 
 /// Repository whose stars are shown.
 pub const REPO: &str = "fir3desert/WgcTUI";
-/// How long a cached value is trusted before querying GitHub again.
-const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
-/// Cache file format: `"<stars> <unix timestamp>"`.
+/// How long a successfully fetched value is trusted before querying GitHub again.
+const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Minimum wait after a failed attempt before trying again (negative cache).
+const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+/// Cache file format: `"<stars or -> <fetched unix ts> <last attempt unix ts>"`.
 const CACHE_PATH: &str = "/var/cache/wgctui/stars.txt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,23 +66,53 @@ impl Stars {
                 receiver: None,
             };
         }
-        let cached = read_cache(Path::new(CACHE_PATH), now());
-        if let Some((count, true)) = cached {
-            return Self {
-                state: StarsState::Count(count),
-                receiver: None,
-            };
+        let path = Path::new(CACHE_PATH);
+        let t = now();
+        let cache = read_cache(path);
+        let stale = cache.and_then(|c| c.stars);
+        match decide(cache, t) {
+            Decision::Fresh(count) => {
+                return Self {
+                    state: StarsState::Count(count),
+                    receiver: None,
+                };
+            }
+            Decision::Backoff => {
+                return Self {
+                    state: stale.map_or(StarsState::Unavailable, StarsState::Count),
+                    receiver: None,
+                };
+            }
+            Decision::Fetch => {}
         }
+        // Record the attempt BEFORE the request, so a failure (or several launches in a row)
+        // cannot trigger more than one request per `RETRY_AFTER`.
+        write_cache(
+            path,
+            Cache {
+                stars: stale,
+                fetched: cache.map_or(0, |c| c.fetched),
+                attempted: t,
+            },
+        );
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let count = fetch_count(REPO);
             if let Some(count) = count {
-                write_cache(Path::new(CACHE_PATH), count, now());
+                let now = now();
+                write_cache(
+                    Path::new(CACHE_PATH),
+                    Cache {
+                        stars: Some(count),
+                        fetched: now,
+                        attempted: now,
+                    },
+                );
             }
             let _ = sender.send(count);
         });
         Self {
-            state: cached.map_or(StarsState::Loading, |(count, _)| StarsState::Count(count)),
+            state: stale.map_or(StarsState::Loading, StarsState::Count),
             receiver: Some(receiver),
         }
     }
@@ -164,16 +204,17 @@ fn parse_count_after_key(text: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Page first (no API quota); the REST API only as a last resort.
 fn fetch_count(repo: &str) -> Option<u64> {
-    let api_url = format!("https://api.github.com/repos/{repo}");
-    fetch_url(&api_url, true)
+    let page_url = format!("https://github.com/{repo}");
+    fetch_url(&page_url, false)
         .as_deref()
-        .and_then(parse_star_count)
+        .and_then(parse_page_star_count)
         .or_else(|| {
-            let page_url = format!("https://github.com/{repo}");
-            fetch_url(&page_url, false)
+            let api_url = format!("https://api.github.com/repos/{repo}");
+            fetch_url(&api_url, true)
                 .as_deref()
-                .and_then(parse_page_star_count)
+                .and_then(parse_star_count)
         })
 }
 
@@ -201,20 +242,67 @@ fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Cached value as `(stars, is_recent)`.
-fn read_cache(path: &Path, now: u64) -> Option<(u64, bool)> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut parts = text.split_whitespace();
-    let count: u64 = parts.next()?.parse().ok()?;
-    let saved: u64 = parts.next()?.parse().ok()?;
-    Some((count, now.saturating_sub(saved) < CACHE_TTL.as_secs()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cache {
+    /// Last known count, if any (`-` in the file when there never was one).
+    stars: Option<u64>,
+    /// When `stars` was last fetched successfully (0 = never).
+    fetched: u64,
+    /// When a request was last attempted, successful or not.
+    attempted: u64,
 }
 
-fn write_cache(path: &Path, count: u64, now: u64) {
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// Recent value: use it, make no request.
+    Fresh(u64),
+    /// Stale, but a request failed (or started) recently: show what we have, make no request.
+    Backoff,
+    /// Stale and nothing tried recently: query GitHub.
+    Fetch,
+}
+
+fn decide(cache: Option<Cache>, now: u64) -> Decision {
+    let Some(c) = cache else {
+        return Decision::Fetch;
+    };
+    if let Some(stars) = c.stars {
+        if c.fetched > 0 && now.saturating_sub(c.fetched) < CACHE_TTL.as_secs() {
+            return Decision::Fresh(stars);
+        }
+    }
+    if now.saturating_sub(c.attempted) < RETRY_AFTER.as_secs() {
+        return Decision::Backoff;
+    }
+    Decision::Fetch
+}
+
+fn read_cache(path: &Path) -> Option<Cache> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut parts = text.split_whitespace();
+    let stars = match parts.next()? {
+        "-" => None,
+        n => Some(n.parse().ok()?),
+    };
+    let fetched: u64 = parts.next()?.parse().ok()?;
+    // Old two-field files: treat the fetch time as the last attempt too.
+    let attempted: u64 = parts.next().map_or(Some(fetched), |t| t.parse().ok())?;
+    Some(Cache {
+        stars,
+        fetched,
+        attempted,
+    })
+}
+
+fn write_cache(path: &Path, cache: Cache) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, format!("{count} {now}\n"));
+    let stars = cache.stars.map_or("-".to_string(), |n| n.to_string());
+    let _ = fs::write(
+        path,
+        format!("{stars} {} {}\n", cache.fetched, cache.attempted),
+    );
 }
 
 #[cfg(test)]
@@ -275,19 +363,43 @@ mod tests {
     }
 
     #[test]
-    fn cache_round_trips_and_expires() {
+    fn cache_round_trips() {
         let dir = temp_dir("cache");
         let path = dir.join("sub").join("stars.txt");
-        assert_eq!(read_cache(&path, 1_000), None);
-        write_cache(&path, 77, 1_000);
-        assert_eq!(read_cache(&path, 1_000 + 60), Some((77, true)));
+        assert_eq!(read_cache(&path), None);
+        let c = Cache { stars: Some(77), fetched: 1_000, attempted: 1_000 };
+        write_cache(&path, c);
+        assert_eq!(read_cache(&path), Some(c));
+        let none = Cache { stars: None, fetched: 0, attempted: 5 };
+        write_cache(&path, none);
+        assert_eq!(read_cache(&path), Some(none));
+        // Old two-field format is still understood.
+        fs::write(&path, "42 900\n").unwrap();
         assert_eq!(
-            read_cache(&path, 1_000 + CACHE_TTL.as_secs() + 1),
-            Some((77, false))
+            read_cache(&path),
+            Some(Cache { stars: Some(42), fetched: 900, attempted: 900 })
         );
         fs::write(&path, "garbage").unwrap();
-        assert_eq!(read_cache(&path, 1_000), None);
+        assert_eq!(read_cache(&path), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decides_between_fresh_backoff_and_fetch() {
+        let ttl = CACHE_TTL.as_secs();
+        let retry = RETRY_AFTER.as_secs();
+        assert_eq!(decide(None, 1_000), Decision::Fetch);
+        let ok = Cache { stars: Some(7), fetched: 1_000, attempted: 1_000 };
+        assert_eq!(decide(Some(ok), 1_000 + 60), Decision::Fresh(7));
+        assert_eq!(decide(Some(ok), 1_000 + ttl + 1), Decision::Fetch);
+        // Stale value, but an attempt just failed: do not retry yet.
+        let failed = Cache { stars: Some(7), fetched: 1_000, attempted: 1_000 + ttl };
+        assert_eq!(decide(Some(failed), 1_000 + ttl + 60), Decision::Backoff);
+        assert_eq!(decide(Some(failed), 1_000 + ttl + retry + 1), Decision::Fetch);
+        // Never had a count and the last attempt failed: also back off.
+        let never = Cache { stars: None, fetched: 0, attempted: 5_000 };
+        assert_eq!(decide(Some(never), 5_000 + 60), Decision::Backoff);
+        assert_eq!(decide(Some(never), 5_000 + retry + 1), Decision::Fetch);
     }
 
     #[test]
