@@ -11,8 +11,9 @@ use ratatui::{
 };
 
 use crate::{
-    App, Kind, Overlay, menu, stars,
+    App, Kind, Overlay, Section, menu, stars,
     theme::*,
+    favorites::VISIBLE_FAVORITES,
     wg::{self, Tunnel, WG_DIR},
 };
 
@@ -236,9 +237,11 @@ fn draw_status(app: &App, f: &mut Frame, area: Rect) {
 
     // Hints are removed from right to left if they do not fit.
     const SEARCH_HINTS: [(&str, &str); 3] = [("↑↓", "next"), ("⏎", "go"), ("Esc", "cancel")];
-    const HINTS: [(&str, &str); 7] = [
+    const HINTS: [(&str, &str); 9] = [
         ("↑↓", "move"),
         ("⏎", "toggle"),
+        ("f", "favorite"),
+        ("Tab", "section"),
         ("/", "search"),
         ("PgUp/PgDn", "details"),
         ("r", "refresh"),
@@ -291,19 +294,18 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
 
     let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(inner);
 
-    let active = app.tunnels.iter().filter(|t| t.active).count();
+    // Number of tunnels in the panel the selection is in (the favorites or the other tunnels;
+    // all of them when there are no favorites). The active count is already in the top bar.
+    let in_panel = match app.state.selected() {
+        Some(i) if app.favorites_in_use() => app.section_indices(app.section_of(i)).len(),
+        _ => app.tunnels.len(),
+    };
     f.render_widget(
         Paragraph::new(Line::from(bold(" TUNNELS", FG_MUTED))),
         parts[0],
     );
     f.render_widget(
-        Paragraph::new(
-            Line::from(vec![
-                sp(format!("{active}"), if active > 0 { GREEN } else { FG_MUTED }),
-                sp(format!("/{} ", app.tunnels.len()), FG_MUTED),
-            ])
-            .alignment(Alignment::Right),
-        ),
+        Paragraph::new(Line::from(sp(format!("{in_panel} "), FG_MUTED)).alignment(Alignment::Right)),
         parts[0],
     );
 
@@ -318,7 +320,24 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
         return;
     }
 
-    let width = parts[1].width as usize;
+    // Favorites go in the upper 20% (three visible at a time, scrolling for more) and everything
+    // else in the lower 80%, with a horizontal line between them. With no favorites, the whole
+    // list is used. (If a very short terminal makes 20% too small for three favorites, the top
+    // section grows just enough, up to half the list.)
+    let fav_idx = app.section_indices(Section::Favorites);
+    let others_idx = app.section_indices(Section::Others);
+    let has_favs = !fav_idx.is_empty();
+    let (fav_area, others_area) = if !has_favs {
+        (None, parts[1])
+    } else {
+        let total = parts[1].height;
+        // 3 rows per favorite (same as the others), plus the separator line.
+        let needed = 3 * fav_idx.len().min(VISIBLE_FAVORITES) as u16 + 1;
+        let top = (total * 20 / 100).max(needed).min(total / 2).max(1);
+        let split = Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).split(parts[1]);
+        (Some(split[0]), split[1])
+    };
+
     let sel = app.state.selected();
     // When search is open, matching letters are highlighted and non-matches are dimmed.
     let hits = if app.overlay == Overlay::Search && !app.finder.query.trim().is_empty() {
@@ -326,19 +345,48 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
     } else {
         None
     };
-    let items: Vec<ListItem> = app
-        .tunnels
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let found = hits
-                .as_ref()
-                .map(|h| h.iter().find(|hit| hit.index == i).map(|hit| hit.positions.as_slice()));
-            tunnel_item(app, t, Some(i) == sel, width, found)
-        })
-        .collect();
-    let list = List::new(items).highlight_style(Style::new().bg(BG_SEL));
-    f.render_stateful_widget(list, parts[1], &mut app.state);
+    let build = |app: &App, idxs: &[usize], width: usize| -> Vec<ListItem<'static>> {
+        idxs.iter()
+            .map(|&i| {
+                let found = hits.as_ref().map(|h| {
+                    h.iter().find(|hit| hit.index == i).map(|hit| hit.positions.as_slice())
+                });
+                tunnel_item(
+                    app,
+                    &app.tunnels[i],
+                    Some(i) == sel,
+                    width,
+                    found,
+                    app.is_favorite(i),
+                    has_favs,
+                )
+            })
+            .collect()
+    };
+
+    if let Some(area) = fav_area {
+        let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
+        let items = build(app, &fav_idx, rows[0].width as usize);
+        app.fav_list.select(sel.and_then(|s| fav_idx.iter().position(|&i| i == s)));
+        let list = List::new(items);
+        f.render_stateful_widget(list, rows[0], &mut app.fav_list);
+        // Horizontal line, like the vertical one on the right; it joins that border with `┤`.
+        f.render_widget(
+            Paragraph::new(Line::from(sp("─".repeat(rows[1].width as usize), BORDER))),
+            rows[1],
+        );
+        if area.right() > 0 && rows[1].right() < area.right() + 1 {
+            f.render_widget(
+                Paragraph::new(Line::from(sp("┤", BORDER))),
+                Rect::new(rows[1].right(), rows[1].y, 1, 1),
+            );
+        }
+    }
+
+    let items = build(app, &others_idx, others_area.width as usize);
+    app.others_list.select(sel.and_then(|s| others_idx.iter().position(|&i| i == s)));
+    let list = List::new(items);
+    f.render_stateful_widget(list, others_area, &mut app.others_list);
 }
 
 /// `found`: `None` = not searching; `Some(None)` = no match; `Some(Some(letters))` = match.
@@ -348,6 +396,8 @@ fn tunnel_item(
     selected: bool,
     width: usize,
     found: Option<Option<&[usize]>>,
+    favorite: bool,
+    reserve_star: bool,
 ) -> ListItem<'static> {
     // Selection bar, like runetui's file finder.
     let bar = if selected { sp("▍", ACCENT) } else { Span::raw(" ") };
@@ -375,17 +425,27 @@ fn tunnel_item(
     };
 
     // bar + space + icon + space + name ... badge + margin
-    let left_len = 4 + t.name.chars().count();
+    // With favorites, every row has a column for the star (left of the icon and name) so that
+    // the icons and names line up in both sections.
+    let star_cols = if reserve_star { 1 + FAV_STAR_WIDTH } else { 0 };
+    let left_len = 4 + star_cols + t.name.chars().count();
     let badge_len = badge_span.content.chars().count();
     let pad = width.saturating_sub(left_len + badge_len + 1).max(1);
 
-    let mut first = vec![bar.clone(), Span::raw(" "), sp(icon, icon_col), Span::raw(" ")];
+    let mut first = vec![bar.clone(), Span::raw(" ")];
+    if favorite {
+        first.push(sp(format!("{FAV_STAR} "), STAR));
+    } else if reserve_star {
+        first.push(Span::raw(" ".repeat(FAV_STAR_WIDTH + 1)));
+    }
+    first.extend([sp(icon, icon_col), Span::raw(" ")]);
     first.extend(name_spans_vec);
     first.push(Span::raw(" ".repeat(pad)));
     first.push(badge_span);
     let line1 = Line::from(first);
 
-    let mut detail: Vec<Span<'static>> = vec![bar.clone(), Span::raw("   ")];
+    let mut detail: Vec<Span<'static>> =
+        vec![bar.clone(), Span::raw(" ".repeat(3 + star_cols))];
     if t.busy.is_some() {
         detail.push(sp("working…", FG_MUTED));
     } else if t.active {
@@ -417,7 +477,15 @@ fn tunnel_item(
         detail.push(sp(txt, FG_MUTED));
     }
 
-    ListItem::new(vec![line1, Line::from(detail), Line::from(bar)])
+    // Same height for every tunnel (favorite or not). The selection background is set here, on
+    // the item, instead of with the list's `highlight_style`: that one is painted over every
+    // cell and would erase the green/yellow background of the ACTIVE / enabling badges.
+    let item = ListItem::new(vec![line1, Line::from(detail), Line::from(bar)]);
+    if selected {
+        item.style(Style::new().bg(BG_SEL))
+    } else {
+        item
+    }
 }
 
 // ---------------------------------------------------------- details
@@ -443,7 +511,14 @@ fn draw_detail(app: &mut App, f: &mut Frame, area: Rect) {
                 (None, true) => badge(" ACTIVE ", GREEN),
                 (None, false) => Span::styled(" INACTIVE ", Style::new().fg(FG_MUTED).bg(BG_SEL)),
             };
-            Line::from(vec![bold(t.name.clone(), FG), Span::raw("  "), state])
+            let mut caption = Vec::new();
+            if app.state.selected().is_some_and(|i| app.is_favorite(i)) {
+                caption.push(sp(format!("{FAV_STAR} "), STAR));
+            }
+            caption.push(bold(t.name.clone(), FG));
+            caption.push(Span::raw("  "));
+            caption.push(state);
+            Line::from(caption)
         }
         None => Line::from(sp("Details", FG_MUTED)),
     };

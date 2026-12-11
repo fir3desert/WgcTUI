@@ -33,6 +33,11 @@ pub const GREEN: Color = rgb(0x8bd49c);
 pub const YELLOW: Color = rgb(0xe5c07b);
 /// GitHub star count in the header.
 pub const STAR: Color = rgb(0xf5c24b);
+/// Favorite marker. Deliberately a little bigger than the header's `★` (GitHub stars): the
+/// emoji star is two cells wide. Change it here if your terminal font lacks it (e.g. "✪").
+pub const FAV_STAR: &str = "⭐";
+/// Display width of `FAV_STAR` in terminal cells.
+pub const FAV_STAR_WIDTH: usize = 2;
 pub const RED: Color = rgb(0xe06c75);
 /// Download (↓) and upload (↑).
 pub const DOWN: Color = rgb(0x56b6c2);

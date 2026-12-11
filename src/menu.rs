@@ -138,17 +138,48 @@ pub const HEADER_TEXT: &str = " WgcTUI ";
 /// The usual static label (with animation disabled).
 pub const HEADER_STATIC: &str = " wgctui ";
 
-/// Like the Esc-menu animation (light sweep followed by a wave), but the wave never ends:
-/// it fades in and keeps moving while the program is running.
-fn header_state(elapsed: Duration) -> (f64, (f64, f64)) {
+/// Time one wave takes to cross the header text from the left edge to the right edge. The next
+/// wave starts only when the previous one has reached the end (there is no overlap and no rest).
+pub const HEADER_PASS_MS: u64 = 1800;
+/// Half-width of the wave, as a fraction of the text width.
+const HEADER_CREST: f64 = 0.3;
+/// The wave fades in over this long right after the initial sweep (first wave only).
+const HEADER_FADE_IN_MS: f64 = 300.0;
+
+/// Header animation: one light sweep when it starts, then a single wave that travels from the
+/// left to the right of the text over and over. Returns the sweep progress (0.0..=1.0) and, once
+/// the sweep is done, the wave's progress (0.0 = at the left edge, 1.0 = at the right edge) and
+/// its strength.
+fn header_state(elapsed: Duration) -> (f64, Option<(f64, f64)>) {
     let ms = elapsed.as_secs_f64() * 1000.0;
     if ms <= SWEEP_MS as f64 {
-        (ms / SWEEP_MS as f64, (0.0, 0.0))
-    } else {
-        let t = (ms - SWEEP_MS as f64) / WAVE_MS as f64;
-        let amplitude = (t / 0.15).min(1.0);
-        (1.0, (t * WAVE_CYCLES, amplitude))
+        return (ms / SWEEP_MS as f64, None);
     }
+    let t = ms - SWEEP_MS as f64;
+    let pass = (t % HEADER_PASS_MS as f64) / HEADER_PASS_MS as f64;
+    (1.0, Some((pass, (t / HEADER_FADE_IN_MS).min(1.0))))
+}
+
+/// Color of a header cell at diagonal position `d` while the wave is at progress `pass`. The
+/// text stays dimmed and only the crest (the plain gradient color) is bright, so the wave is
+/// always visible; the crest starts on the first letter and ends on the last one, and then the
+/// next wave begins again from the left.
+fn header_wave_shade(d: f64, pass: f64, strength: f64, width: usize) -> Color {
+    let finale = lerp(BANNER_TOP, BANNER_BOTTOM, d as f32);
+    // Last letter's position, so the crest ends exactly there.
+    let last = (width.saturating_sub(1)) as f64 / width.max(1) as f64;
+    let (from, to) = (-HEADER_CREST * 0.5, last + HEADER_CREST * 0.5);
+    let center = from + pass * (to - from);
+    let x = (d - center) / HEADER_CREST;
+    let crest = if x.abs() < 1.0 {
+        let c = (std::f64::consts::FRAC_PI_2 * x).cos();
+        (c * c) as f32
+    } else {
+        0.0
+    };
+    let dark = lerp((0, 0, 0), finale, WAVE_TROUGH);
+    let color = lerp(finale, lerp(dark, finale, crest), strength as f32);
+    Color::Rgb(color.0, color.1, color.2)
 }
 
 /// Is the header text still in its initial sweep? (Used to render more frames.)
@@ -169,16 +200,18 @@ pub fn header_label(elapsed: Option<Duration>) -> Vec<Span<'static>> {
     let Some(elapsed) = elapsed else {
         return vec![badge(HEADER_STATIC, ACCENT)];
     };
-    let (reveal, wave) = header_state(elapsed);
+    let (reveal, pass) = header_state(elapsed);
     let width = HEADER_TEXT.chars().count();
     HEADER_TEXT
         .chars()
         .enumerate()
         .map(|(col, ch)| {
-            let style = Style::new()
-                .fg(shade(diagonal(0, col, 1, width), reveal, wave))
-                .bg(BG_ALT)
-                .add_modifier(Modifier::BOLD);
+            let d = diagonal(0, col, 1, width);
+            let color = match pass {
+                Some((pass, strength)) => header_wave_shade(d, pass, strength, width),
+                None => shade(d, reveal, (0.0, 0.0)),
+            };
+            let style = Style::new().fg(color).bg(BG_ALT).add_modifier(Modifier::BOLD);
             Span::styled(ch.to_string(), style)
         })
         .collect()
@@ -553,8 +586,9 @@ fn option_text(app: &App, item: OptionItem) -> OptionText {
                 value_color,
                 description: format!(
                     "Show stars for github.com/{} in the upper-right corner of the \
-                     header. They are fetched once per hour in the background with curl. This is \
-                     wgctui's only network access; when OFF, they are hidden and no request is made.",
+                     header. They are read from the public repository page (not the rate-limited API) in the \
+                     background with curl and cached for 6 hours. This is wgctui's only network \
+                     access; when OFF, they are hidden and no request is made.",
                     crate::stars::REPO
                 ),
             }
@@ -689,8 +723,10 @@ pub fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     }
     dim_background(frame, area, 1.0, app.header_keep);
 
-    const KEYS: [(&str, &str); 10] = [
-        ("↑ ↓  ·  j k", "Move through the tunnel list"),
+    const KEYS: [(&str, &str); 12] = [
+        ("↑ ↓  ·  j k", "Move within the favorites or the other tunnels"),
+        ("f", "Add or remove a favorite (shown on top, three at a time)"),
+        ("Tab", "Switch between favorites and the other tunnels"),
         ("g  ·  G", "Go to the first / last item"),
         ("Enter  ·  Space", "Enable or disable the tunnel"),
         ("/", "Search tunnels by name"),
@@ -851,6 +887,64 @@ mod tests {
             seen.insert(format!("{colors:?}"));
         }
         assert!(seen.len() > 1, "the wave should keep moving");
+    }
+
+    /// Colors of the header letters when the animation clock reads `ms` milliseconds.
+    fn header_colors_at(ms: u64) -> Vec<Color> {
+        header_label(Some(Duration::from_millis(ms))).iter().map(|s| s.style.fg.unwrap()).collect()
+    }
+
+    fn brightness(c: Color) -> u32 {
+        match c {
+            Color::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn the_header_wave_repeats_exactly_every_pass() {
+        let start = SWEEP_MS;
+        let mid = header_colors_at(start + HEADER_PASS_MS + HEADER_PASS_MS / 2);
+        for k in 2..5 {
+            assert_eq!(header_colors_at(start + k * HEADER_PASS_MS + HEADER_PASS_MS / 2), mid, "pass {k}");
+        }
+        // It keeps moving: different moments of a pass look different.
+        assert_ne!(
+            header_colors_at(start + HEADER_PASS_MS + HEADER_PASS_MS / 4),
+            header_colors_at(start + HEADER_PASS_MS + HEADER_PASS_MS * 3 / 4)
+        );
+    }
+
+    #[test]
+    fn the_header_never_goes_back_to_a_plain_red_text() {
+        // After the sweep, at every moment some letters are dimmed (the wave is always visible).
+        let full = |col: usize| {
+            let d = diagonal(0, col, 1, HEADER_TEXT.chars().count());
+            let (r, g, b) = lerp(BANNER_TOP, BANNER_BOTTOM, d as f32);
+            u32::from(r) + u32::from(g) + u32::from(b)
+        };
+        for ms in (SWEEP_MS + 600..SWEEP_MS + 5 * HEADER_PASS_MS).step_by(25) {
+            let colors = header_colors_at(ms);
+            let dimmed = (1..colors.len() - 1).filter(|&c| brightness(colors[c]) * 10 < full(c) * 8).count();
+            assert!(dimmed >= 1, "{ms} ms: {colors:?}");
+        }
+    }
+
+    #[test]
+    fn only_one_header_crest_is_visible_at_a_time() {
+        let last = HEADER_TEXT.chars().count() - 1;
+        // Early in the pass the crest is on the left and the right side is still dim...
+        let early: Vec<u32> = header_colors_at(SWEEP_MS + HEADER_PASS_MS + HEADER_PASS_MS * 40 / 100)
+            .into_iter()
+            .map(brightness)
+            .collect();
+        assert!(early[2] > early[last - 1], "{early:?}");
+        // ...and late in the pass it is on the right while the left side has gone dim again.
+        let late: Vec<u32> = header_colors_at(SWEEP_MS + HEADER_PASS_MS + HEADER_PASS_MS * 75 / 100)
+            .into_iter()
+            .map(brightness)
+            .collect();
+        assert!(late[last - 1] > late[2], "{late:?}");
     }
 
     #[test]

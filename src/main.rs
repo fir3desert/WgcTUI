@@ -1,6 +1,7 @@
 //! wgctui: a WireGuard TUI client for enabling and disabling multiple tunnels.
 
 mod config;
+mod favorites;
 mod finder;
 mod menu;
 mod stars;
@@ -23,6 +24,7 @@ use ratatui::{
 };
 
 use config::{Config, Setting};
+use favorites::{Favorites, Toggled};
 use finder::Finder;
 use stars::Stars;
 use wg::{Msg, Tunnel, WG_DIR};
@@ -101,6 +103,26 @@ pub enum Kind {
     Err,
 }
 
+/// The two parts of the tunnel list: favorites on top, everything else below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Favorites,
+    Others,
+}
+
+impl Section {
+    fn other(self) -> Self {
+        match self {
+            Section::Favorites => Section::Others,
+            Section::Others => Section::Favorites,
+        }
+    }
+
+    fn slot(self) -> usize {
+        self as usize
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Overlay {
     None,
@@ -112,7 +134,16 @@ pub enum Overlay {
 
 pub struct App {
     pub tunnels: Vec<Tunnel>,
+    /// Selected tunnel (an index into `tunnels`, whichever section it is in).
     pub state: ListState,
+    /// Scroll state of each section, used only for drawing (see `ui::draw_list`).
+    pub fav_list: ListState,
+    pub others_list: ListState,
+    /// Favorite tunnels (key `f`; any number, three are visible at a time).
+    pub favorites: Favorites,
+    favorites_path: PathBuf,
+    /// Last tunnel selected in each section, so `Tab` returns to it.
+    section_memory: [Option<String>; 2],
     pub scroll: u16,
     pub status: String,
     pub status_kind: Kind,
@@ -170,6 +201,11 @@ impl App {
         App {
             tunnels: Vec::new(),
             state: ListState::default(),
+            fav_list: ListState::default(),
+            others_list: ListState::default(),
+            favorites: if cfg!(test) { Favorites::default() } else { Favorites::load() },
+            favorites_path: PathBuf::from(favorites::FAVORITES_PATH),
+            section_memory: [None, None],
             scroll: 0,
             status: String::new(),
             status_kind: Kind::Info,
@@ -381,13 +417,83 @@ impl App {
         self.history.retain(|k, _| alive.contains(k));
     }
 
+    pub fn is_favorite(&self, idx: usize) -> bool {
+        self.tunnels.get(idx).is_some_and(|t| self.favorites.contains(&t.name))
+    }
+
+    /// Is any existing tunnel a favorite (so the list is split in two panels)?
+    pub fn favorites_in_use(&self) -> bool {
+        (0..self.tunnels.len()).any(|i| self.is_favorite(i))
+    }
+
+    /// Section of tunnel `idx`.
+    pub fn section_of(&self, idx: usize) -> Section {
+        if self.is_favorite(idx) { Section::Favorites } else { Section::Others }
+    }
+
+    /// Indices (into `tunnels`, in list order) of the tunnels in a section.
+    pub fn section_indices(&self, section: Section) -> Vec<usize> {
+        (0..self.tunnels.len()).filter(|&i| self.section_of(i) == section).collect()
+    }
+
+    /// Move within the current section only; `Tab` is what changes section.
     fn move_sel(&mut self, delta: i32) {
-        let n = self.tunnels.len() as i32;
-        if n == 0 {
+        let Some(cur) = self.state.selected() else {
+            if !self.tunnels.is_empty() {
+                self.select(0);
+            }
+            return;
+        };
+        let idxs = self.section_indices(self.section_of(cur));
+        let n = idxs.len() as i32;
+        let Some(pos) = idxs.iter().position(|&i| i == cur) else { return };
+        self.select(idxs[(pos as i32 + delta).rem_euclid(n) as usize]);
+    }
+
+    /// First (`false`) or last (`true`) tunnel of the current section.
+    fn jump_sel(&mut self, last: bool) {
+        let Some(cur) = self.state.selected() else {
+            if !self.tunnels.is_empty() {
+                self.select(0);
+            }
+            return;
+        };
+        let idxs = self.section_indices(self.section_of(cur));
+        if let Some(&i) = if last { idxs.last() } else { idxs.first() } {
+            self.select(i);
+        }
+    }
+
+    /// `Tab`: jump to the other section (to the tunnel last selected there, or its first one).
+    fn switch_section(&mut self) {
+        let Some(cur) = self.state.selected() else { return };
+        let from = self.section_of(cur);
+        let to = from.other();
+        let idxs = self.section_indices(to);
+        if idxs.is_empty() {
             return;
         }
-        let cur = self.state.selected().unwrap_or(0) as i32;
-        self.select((cur + delta).rem_euclid(n) as usize);
+        self.section_memory[from.slot()] = self.tunnels.get(cur).map(|t| t.name.clone());
+        let remembered = self.section_memory[to.slot()]
+            .as_ref()
+            .and_then(|name| idxs.iter().copied().find(|&i| &self.tunnels[i].name == name));
+        self.select(remembered.unwrap_or(idxs[0]));
+    }
+
+    /// `f`: add or remove the selected tunnel from the favorites.
+    fn toggle_favorite(&mut self) {
+        let Some(name) = self.selected().map(|t| t.name.clone()) else { return };
+        let msg = match self.favorites.toggle(&name) {
+            Toggled::Added => format!("{name} added to favorites"),
+            Toggled::Removed => format!("{name} removed from favorites"),
+        };
+        self.set_status(msg, Kind::Ok);
+        if let Err(e) = self.favorites.save_to(&self.favorites_path) {
+            self.set_status(
+                format!("Could not save {}: {e}", self.favorites_path.display()),
+                Kind::Err,
+            );
+        }
     }
 
     fn toggle(&mut self) {
@@ -678,16 +784,10 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
-            KeyCode::Home | KeyCode::Char('g') => {
-                if !self.tunnels.is_empty() {
-                    self.select(0);
-                }
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                if !self.tunnels.is_empty() {
-                    self.select(self.tunnels.len() - 1);
-                }
-            }
+            KeyCode::Home | KeyCode::Char('g') => self.jump_sel(false),
+            KeyCode::End | KeyCode::Char('G') => self.jump_sel(true),
+            KeyCode::Char('f') => self.toggle_favorite(),
+            KeyCode::Tab => self.switch_section(),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
             KeyCode::Enter | KeyCode::Char(' ') => self.toggle(),
@@ -1516,5 +1616,209 @@ mod tests {
         // There is no longer a floating window over the list.
         let screen: String = (0..24u16).map(row).collect::<Vec<_>>().join("\n");
         assert!(!screen.contains("Search tunnel"));
+    }
+
+    // -------------------------------------------------------------- favorites
+
+    fn favorites_app(tag: &str) -> App {
+        let mut app = app_with(all_off(), tag);
+        app.favorites_path =
+            std::env::temp_dir().join(format!("wgctui-fav-app-{}-{tag}.conf", std::process::id()));
+        app.tunnels = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+            .map(tunnel_named)
+            .into_iter()
+            .collect();
+        app.state.select(Some(0));
+        app
+    }
+
+    fn favorite(app: &mut App, idx: usize) {
+        app.select(idx);
+        app.on_key(KeyCode::Char('f'), NONE);
+    }
+
+    fn draw_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| ui::draw(app, f)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn f_adds_and_removes_a_favorite_and_saves_it() {
+        let mut app = favorites_app("toggle");
+        favorite(&mut app, 2);
+        assert!(app.is_favorite(2));
+        let saved = Favorites::load_from(&app.favorites_path);
+        assert!(saved.contains("charlie"));
+        app.on_key(KeyCode::Char('f'), NONE);
+        assert!(!app.is_favorite(2));
+        assert!(Favorites::load_from(&app.favorites_path).is_empty());
+        let _ = std::fs::remove_file(&app.favorites_path);
+    }
+
+    #[test]
+    fn any_number_of_favorites_can_be_added() {
+        let mut app = favorites_app("many");
+        for i in 0..5 {
+            favorite(&mut app, i);
+        }
+        assert_eq!(app.favorites.len(), 5);
+        assert!((0..5).all(|i| app.is_favorite(i)) && !app.is_favorite(5));
+        let _ = std::fs::remove_file(&app.favorites_path);
+    }
+
+    #[test]
+    fn arrows_stay_in_their_section_and_tab_switches() {
+        let mut app = favorites_app("nav");
+        favorite(&mut app, 1); // bravo
+        favorite(&mut app, 4); // echo
+        app.select(1);
+        app.on_key(KeyCode::Down, NONE);
+        assert_eq!(app.state.selected(), Some(4), "down goes to the next favorite");
+        app.on_key(KeyCode::Down, NONE);
+        assert_eq!(app.state.selected(), Some(1), "and wraps inside the favorites");
+        app.on_key(KeyCode::Tab, NONE);
+        assert_eq!(app.state.selected(), Some(0), "Tab goes to the other tunnels");
+        app.on_key(KeyCode::Up, NONE);
+        assert_eq!(app.state.selected(), Some(5), "up wraps inside the other tunnels");
+        app.on_key(KeyCode::Tab, NONE);
+        assert_eq!(app.state.selected(), Some(1), "Tab returns to the last favorite used");
+        let _ = std::fs::remove_file(&app.favorites_path);
+    }
+
+    /// The list column (left 34 columns) without the header row and the status bar, which
+    /// repeat the selected tunnel's name.
+    fn list_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let rows: Vec<String> =
+            draw_rows(app, w, h).iter().map(|r| r.chars().take(34).collect()).collect();
+        rows[1..rows.len() - 1].to_vec()
+    }
+
+    fn row_of(rows: &[String], name: &str) -> usize {
+        rows.iter().position(|r| r.contains(name)).unwrap_or(usize::MAX)
+    }
+
+    #[test]
+    fn favorites_are_drawn_on_top_with_the_star_left_of_the_name() {
+        let mut app = favorites_app("draw");
+        favorite(&mut app, 3); // delta
+        favorite(&mut app, 5); // foxtrot
+        app.select(0);
+        let rows = list_rows(&mut app, 100, 40);
+        assert!(!rows.iter().any(|r| r.contains("OTHERS") || r.contains("FAVORITES")));
+        // A horizontal line separates favorites (above) from the rest (below).
+        let line = rows.iter().position(|r| r.contains("────")).expect("separator line");
+        assert!(row_of(&rows, "delta") < line && row_of(&rows, "foxtrot") < line);
+        assert!(row_of(&rows, "alpha") > line && row_of(&rows, "echo") > line);
+        // The star is to the left of the name, and only favorites have it.
+        let delta = &rows[row_of(&rows, "delta")];
+        assert!(delta.find(theme::FAV_STAR).unwrap() < delta.find("delta").unwrap(), "{delta:?}");
+        assert!(!rows[row_of(&rows, "alpha")].contains(theme::FAV_STAR));
+        // The icons and names line up in both sections.
+        let col = |row: &str, needle: &str| {
+            let byte = row.find(needle).unwrap();
+            row[..byte].chars().count()
+        };
+        assert_eq!(col(delta, "delta"), col(&rows[row_of(&rows, "alpha")], "alpha"));
+        let _ = std::fs::remove_file(&app.favorites_path);
+    }
+
+    #[test]
+    fn three_favorites_are_visible_in_the_top_fifth_and_the_rest_scroll() {
+        let mut app = favorites_app("three");
+        for i in [0, 1, 2, 3, 4] {
+            favorite(&mut app, i);
+        }
+        app.select(0);
+        let rows = list_rows(&mut app, 100, 40);
+        let line = rows.iter().position(|r| r.contains("────")).unwrap();
+        // 2 title rows, then 3 favorites × 3 rows, then the line.
+        assert_eq!(line, 11);
+        let visible = ["alpha", "bravo", "charlie", "delta", "echo"]
+            .iter()
+            .filter(|n| row_of(&rows, n) < line)
+            .count();
+        assert_eq!(visible, 3, "only three favorites are visible at a time");
+        // Selecting the last one scrolls the favorites section to it.
+        app.select(4);
+        let rows = list_rows(&mut app, 100, 40);
+        let line = rows.iter().position(|r| r.contains("────")).unwrap();
+        assert!(row_of(&rows, "echo") < line, "the selected favorite scrolls into view");
+        assert!(row_of(&rows, "alpha") > line || row_of(&rows, "alpha") == usize::MAX);
+        let _ = std::fs::remove_file(&app.favorites_path);
+    }
+
+    fn draw_buf(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| ui::draw(app, f)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn the_selection_bar_is_equally_tall_in_both_sections() {
+        let mut app = favorites_app("height");
+        favorite(&mut app, 1);
+        for (sel, name) in [(1usize, "favorite"), (3, "other")] {
+            app.select(sel);
+            let buf = draw_buf(&mut app, 100, 40);
+            let bar = (0..40u16).filter(|&y| buf[(0, y)].symbol() == "▍").count();
+            assert_eq!(bar, 3, "the selected {name} tunnel's bar is 3 rows tall");
+        }
+        let _ = std::fs::remove_file(&app.favorites_path);
+    }
+
+    #[test]
+    fn selecting_an_active_tunnel_keeps_its_green_badge() {
+        let mut app = favorites_app("badge");
+        app.tunnels[3].active = true;
+        for selected in [false, true] {
+            app.select(if selected { 3 } else { 0 });
+            let buf = draw_buf(&mut app, 100, 40);
+            let y = (2..40u16)
+                .find(|&y| (0..34u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains("ACTIVE"))
+                .expect("the ACTIVE badge is drawn");
+            let x = (0..34u16).find(|&x| buf[(x, y)].symbol() == "A").unwrap();
+            assert_eq!(buf[(x, y)].bg, theme::GREEN, "selected={selected}: badge keeps its green");
+            // The rest of the selected row still gets the selection background.
+            if selected {
+                assert_eq!(buf[(18, y)].bg, theme::BG_SEL);
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_counter_shows_the_tunnels_of_the_panel_in_use() {
+        let mut app = favorites_app("counter");
+        let counter = |app: &mut App| {
+            let rows = draw_rows(app, 100, 40);
+            let title = rows.iter().find(|r| r.contains("TUNNELS") && !r.contains("active")).unwrap();
+            title.chars().take(34).collect::<String>().replace("TUNNELS", "").replace('│', "").trim().to_string()
+        };
+        assert_eq!(counter(&mut app), "6", "no favorites: all of them");
+        favorite(&mut app, 1);
+        favorite(&mut app, 2);
+        app.select(1);
+        assert_eq!(counter(&mut app), "2", "in the favorites panel");
+        app.select(4);
+        assert_eq!(counter(&mut app), "4", "in the other panel");
+        let _ = std::fs::remove_file(&app.favorites_path);
+    }
+
+    #[test]
+    fn without_favorites_the_whole_list_is_used() {
+        let mut app = favorites_app("none");
+        let rows = draw_rows(&mut app, 100, 40);
+        assert!(!rows.iter().any(|r| r.contains("FAVORITES") || r.contains("OTHERS")));
+        assert!(rows.iter().any(|r| r.contains("alpha")));
+    }
+
+    #[test]
+    fn the_favorite_star_is_bigger_than_the_github_one() {
+        let width = |text: &'static str| ratatui::text::Span::raw(text).width();
+        assert!(width(theme::FAV_STAR) > width("★"));
+        assert_eq!(width(theme::FAV_STAR), theme::FAV_STAR_WIDTH);
     }
 }

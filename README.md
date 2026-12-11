@@ -17,6 +17,9 @@ Written in Rust with [ratatui](https://ratatui.rs). The binary is called `wgctui
   last handshake, transferred bytes, keepalive) and the full configuration.
 - **Keys stay hidden.** `PrivateKey` and `PresharedKey` are always replaced by `(hidden)` before
   the configuration reaches the screen.
+- **Favorites.** `f` adds or removes the selected tunnel from your favorites (as many as you
+  like). They are shown on top, marked with a `⭐` left of the name, three at a time (the section
+  scrolls for more), separated from the other tunnels by a horizontal line.
 - **Fuzzy tunnel finder.** `/` searches tunnel names as you type, highlights the matching letters
   and jumps to the best match.
 - **Esc menu with OPTIONS, HELP and QUIT**, an animated banner, and a runetui-style options
@@ -64,7 +67,10 @@ The screen has four parts:
 1. **Header** (one row). The animated `WGC TUI` label, the selected tunnel (`› name`), the number
    of active tunnels (`2/5 active`) and, at the far right, the GitHub star count.
 2. **Tunnel list** (left column). `●` marks an active tunnel, `○` an inactive one. Active tunnels
-   show their current `↓` / `↑` rates.
+   show their current `↓` / `↑` rates. With favorites, the list is split in two sections:
+   favorites in the upper 20% and all other tunnels below, each scrolling on its own. Every row has
+   the same height, and the number at the top is the count of tunnels in the section you are in.
+   With no favorites, the whole list is used.
 3. **Details panel** (right). Sections `STATUS`, `TRAFFIC`, `PEER n` and `CONFIGURATION` for the
    selected tunnel. Scroll it with `PgUp` / `PgDn`.
 4. **Status bar** (bottom). A badge (`TUNNELS`, `WORKING`, `OK`, `ERROR` or `SEARCH`), the latest
@@ -81,9 +87,11 @@ Quitting `wgctui` does **not** change tunnel state: whatever was up stays up.
 
 | Key | Action |
 |-----|--------|
-| `↑` `↓` / `k` `j` | Move through the list (wraps around) |
-| `g` / `Home` | First tunnel |
-| `G` / `End` | Last tunnel |
+| `↑` `↓` / `k` `j` | Move within the current section (wraps around) |
+| `Tab` | Switch between favorites and the other tunnels (returns to the last tunnel used there) |
+| `f` | Add or remove the selected tunnel from the favorites |
+| `g` / `Home` | First tunnel of the current section |
+| `G` / `End` | Last tunnel of the current section |
 | `Enter` / `Space` | Enable or disable the selected tunnel |
 | `/` | Search tunnels by name |
 | `PgUp` / `PgDn` | Scroll the details panel |
@@ -144,7 +152,7 @@ Options are saved to `/etc/wgctui.conf` as soon as you change them.
 
 | Setting | What it animates | When OFF |
 |---------|------------------|----------|
-| `Header animation` | The upper-left label (light sweep, then an endless wave over the red gradient). | Static ` wgctui ` label on a red background. |
+| `Header animation` | The upper-left label: one light sweep, then a wave that travels from the left to the right edge over the red gradient and starts again from the left, forever. | Static ` wgctui ` label on a red background. |
 | `Banner animation` | The large banner in the Esc menu. | The finished banner, without animation. |
 | `Menu animation` | The menu entrance (background dims and the menu fades in). | The menu appears immediately. |
 
@@ -176,7 +184,24 @@ menu_animation = on
 |------|---------|
 | `/etc/wireguard/*.conf` | Tunnel definitions (read-only; never modified). |
 | `/etc/wgctui.conf` | Saved options. |
+| `/etc/wgctui-favorites.conf` | Favorite tunnels, one name per line (`#` starts a comment). Written when you press `f`. |
 | `/var/cache/wgctui/stars.txt` | Cached star count and the time of the last attempt. |
+
+## Favorites
+
+Press `f` on a tunnel to mark it as a favorite, and again to remove it. You can have any number.
+Favorites are saved immediately to `/etc/wgctui-favorites.conf`:
+
+```
+# wgctui favorites (one tunnel per line)
+home
+work
+```
+
+Names that no longer match a `.conf` are ignored (they stay in the file), duplicates are dropped, and blank lines and
+`#` comments are skipped. The `⭐` marker is an emoji that takes two terminal cells, so it is a bit
+bigger than the header's `★`. If your font does not have it, change `FAV_STAR` (and
+`FAV_STAR_WIDTH` if the new symbol has a different width) in `src/theme.rs`, for example to `"✪"`.
 
 ## GitHub stars
 
@@ -203,7 +228,7 @@ or set `show_stars = off`.
 ## Performance
 
 The render loop runs fast only while a visible animation is active: about 60 fps for the header's
-initial sweep, the open banner and the menu entrance, and about 30 fps for the header's endless
+initial sweep, the open banner and the menu entrance, and about 30 fps for the header's repeating
 wave. The `WORKING` spinner uses about 12 fps. With all animations off, the loop falls back to
 one frame every 100 ms.
 
@@ -229,9 +254,10 @@ Source layout:
 | `src/ui.rs` | Header, tunnel list, details panel and status bar. |
 | `src/menu.rs` | Esc menu, banner, OPTIONS and HELP screens, animations. |
 | `src/finder.rs` | Fuzzy tunnel search. |
+| `src/favorites.rs` | Favorite tunnels and their file. |
 | `src/config.rs` | Loading and saving `/etc/wgctui.conf`. |
 | `src/stars.rs` | GitHub star counter, cache and backoff. |
-| `src/theme.rs` | Color palette and styling helpers. |
+| `src/theme.rs` | Color palette and styling helpers, including the favorite marker `FAV_STAR`. |
 
 ## License
 
