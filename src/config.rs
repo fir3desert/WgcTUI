@@ -1,7 +1,8 @@
 //! wgctui configuration.
 //!
-//! The program always runs as root (`wg::ensure_root` relaunches it with sudo), so the file
-//! lives in /etc and does not depend on the HOME directory inherited by sudo.
+//! The program always runs elevated (`wg::ensure_root` relaunches it with sudo on Linux, or
+//! through UAC on Windows), so the file lives in a system location (`/etc/wgctui.conf` on Linux,
+//! `%ProgramData%\wgctui\wgctui.conf` on Windows) and does not depend on the user's HOME.
 //!
 //! Format (one key per line, `#` for comments):
 //!
@@ -27,7 +28,6 @@
 
 use std::{fs, io, path::Path};
 
-pub const CONFIG_PATH: &str = "/etc/wgctui.conf";
 
 /// Default, minimum, and maximum update intervals, in milliseconds.
 pub const DEFAULT_UPDATE_MS: u32 = 1000;
@@ -145,7 +145,7 @@ impl Config {
 
     /// Read the file; use defaults if it is missing or malformed.
     pub fn load() -> Self {
-        Self::load_from(CONFIG_PATH)
+        Self::load_from(crate::wg::config_path())
     }
 
     pub fn load_from(path: impl AsRef<Path>) -> Self {
@@ -191,7 +191,7 @@ impl Config {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        self.save_to(CONFIG_PATH)
+        self.save_to(crate::wg::config_path())
     }
 
     pub fn save_to(&self, path: impl AsRef<Path>) -> io::Result<()> {

@@ -467,7 +467,7 @@ fn render_compact_menu(frame: &mut Frame, area: Rect, selected: usize, appear: f
         width,
         height,
     );
-    let block = framed_at("WGC TUI", appear);
+    let block = framed_at("WGc TUI", appear);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
@@ -595,7 +595,7 @@ fn option_text(app: &App, item: OptionItem) -> OptionText {
         }
         OptionItem::HeaderAnimation => animation(
             "Header animation",
-            "Animated \"WGC TUI\" text in the upper-left corner: a light sweep followed by an \
+            "Animated \"WGc TUI\" text in the upper-left corner: a light sweep followed by an \
              endless wave. OFF: show the static \" wgctui \" label.",
         ),
         OptionItem::BannerAnimation => animation(
@@ -758,7 +758,10 @@ pub fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         "Multiple tunnels can be active at the same time.",
         "★ N: repository's GitHub stars (hide them in OPTIONS → General).",
         "Animations (OPTIONS): header, banner, and menu work independently.",
-        "Settings and interval (100–20000 ms) are in /etc/wgctui.conf.",
+        &format!(
+            "Settings and interval (100–20000 ms) are in {}.",
+            crate::wg::config_path().display()
+        ),
         "Press any key to return.",
     ] {
         lines.push(Line::from(vec![Span::raw("  "), sp(note, FG_MUTED)]));
@@ -1504,12 +1507,35 @@ mod tests {
     }
 
     #[test]
+    fn every_screen_is_drawable_by_the_classic_windows_console() {
+        use crate::glyphs::{apply_mode, tests::is_console_safe, Mode};
+        for (n, overlay) in [Overlay::None, Overlay::Menu, Overlay::Options, Overlay::Help].into_iter().enumerate() {
+            for (w, h) in [(100, 30), (60, 20), (140, 40)] {
+                let mut app = app_with(Config::default());
+                app.overlay = overlay;
+                let mut buf = render(&mut app, w, h);
+                apply_mode(&mut buf, Mode::Safe);
+                for cell in buf.content.iter() {
+                    for ch in cell.symbol().chars() {
+                        // The banner uses full and shaded blocks, which the console has.
+                        assert!(
+                            is_console_safe(ch) || ch == '★',
+                            "{ch:?} (U+{:04X}) on overlay {n} at {w}x{h}",
+                            ch as u32
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn help_mentions_the_new_menu_and_the_settings() {
         let mut app = app_with(Config::default());
         app.overlay = Overlay::Help;
         let text = screen(&render(&mut app, 100, 30));
         assert!(text.contains("OPTIONS · HELP · QUIT"));
-        assert!(text.contains("/etc/wgctui.conf"));
+        assert!(text.contains(&crate::wg::config_path().display().to_string()));
         assert!(text.contains("Update interval"));
         assert!(text.contains("100–20000 ms"));
         assert!(!text.contains("RESUME"));

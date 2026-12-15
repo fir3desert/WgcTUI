@@ -1,49 +1,121 @@
+<p align="center"><img src="assets/logo.svg" alt="WGc logo" width="140"></p>
+
 # WgcTUI
 
-A terminal UI for managing WireGuard client tunnels. List every `.conf` in `/etc/wireguard`, turn
-any number of them on and off with one key, and watch live status, traffic and handshakes without
-leaving the terminal.
+A terminal UI for managing WireGuard client tunnels on **Windows and Linux**.
 
-Written in Rust with [ratatui](https://ratatui.rs). The binary is called `wgctui`.
+`wgctui` shows your tunnels in a fast, keyboard-driven interface, lets you enable or disable
+multiple tunnels at once, and displays live status, traffic, handshakes, and configuration details
+without leaving the terminal.
+
+Written in Rust with [ratatui](https://ratatui.rs).
 
 ## Features
 
 - **Multiple tunnels at once.** Enable or disable any tunnel with `Enter`. Operations run on
-  worker threads, so you can start several at the same time and the interface never blocks.
-- **Live status.** Each tunnel shows whether it is active, its current download/upload rate, and
-  `waiting for handshake…` until the first handshake completes.
-- **Details panel.** For the selected tunnel: status, address, listen port, public key, endpoint,
-  per-direction traffic with sparkline graphs, one block per peer (key, endpoint, allowed IPs,
-  last handshake, transferred bytes, keepalive) and the full configuration.
-- **Keys stay hidden.** `PrivateKey` and `PresharedKey` are always replaced by `(hidden)` before
-  the configuration reaches the screen.
-- **Favorites.** `f` adds or removes the selected tunnel from your favorites (as many as you
-  like). They are shown on top, marked with a `⭐` left of the name, three at a time (the section
-  scrolls for more), separated from the other tunnels by a horizontal line.
-- **Fuzzy tunnel finder.** `/` searches tunnel names as you type, highlights the matching letters
-  and jumps to the best match.
-- **Esc menu with OPTIONS, HELP and QUIT**, an animated banner, and a runetui-style options
-  screen with tabs.
-- **Animations you can turn off.** Header, banner and menu animations are independent switches.
-- **Configurable refresh rate**, like btop's `update_ms` (100–20000 ms, default 1000 ms).
-- **Optional GitHub star counter** in the header's upper-right corner. This is the program's only
-  network access and can be disabled.
+  worker threads, so the interface stays responsive.
+- **Live status.** See whether each tunnel is active, current download/upload rates, and a
+  `waiting for handshake…` indicator until the first handshake completes.
+- **Details panel.** Inspect status, address, listen port, public key, endpoint, traffic with
+  sparklines, per-peer information, and the full tunnel configuration.
+- **Keys stay hidden.** `PrivateKey` and `PresharedKey` values are replaced with `(hidden)` before
+  they are shown.
+- **Favorites.** Press `f` to pin/unpin tunnels. Favorites are shown at the top in their own
+  section.
+- **Fuzzy search.** Press `/` to search tunnel names as you type.
+- **Configurable UI.** Update interval and animation/star settings are configurable from the
+  built-in Options screen.
+- **Optional GitHub star counter.** The only network access in the app, and it can be disabled.
 
-## Requirements
+## Platform support
 
-| Requirement | Why |
-|-------------|-----|
-| Linux | Tunnel state is read from `/sys/class/net` and `wg`. |
-| `wireguard-tools` | Provides `wg` (status) and `wg-quick` (enable/disable). |
-| Root privileges | Needed to read `/etc/wireguard` and run `wg-quick`. If you start `wgctui` as a normal user it relaunches itself through `sudo`, which asks for the password before the interface opens. |
-| `curl` *(optional)* | Only used for the GitHub star counter. Without it the header shows `★ —`. |
-| A terminal with true-color support | The theme uses RGB colors. |
-| Rust 1.78 or newer | Only to build from source (the lockfile uses format version 4). |
+| Platform | Tunnel source | Enable/disable | Privileges |
+|---|---|---|---|
+| Windows 10/11 | WireGuard for Windows app data (`Program Files\WireGuard\Data\Configurations`) | `wireguard.exe /installtunnelservice` and `/uninstalltunnelservice` | Administrator (UAC relaunch supported) |
+| Linux | `/etc/wireguard/*.conf` | `wg-quick up/down` | root (`sudo` relaunch supported) |
 
-Tunnels are the `*.conf` files in `/etc/wireguard`. The file name (without `.conf`) is the tunnel
-name and the interface name used by `wg-quick`.
+## Windows
 
-## Installation
+### Requirements
+
+- Windows 10 or 11
+- [WireGuard for Windows](https://www.wireguard.com/install/) installed
+- Administrator privileges (to manage tunnel services)
+- [Windows Terminal](https://aka.ms/terminal) recommended for best rendering
+- `curl.exe` *(optional, included with Windows 10 1803+)* for the GitHub star counter
+
+### Install
+
+You can use a prebuilt `wgctui.exe` or build from source.
+
+To install the `wgctui` command system-wide (adds it to the system `PATH`), run once from an
+elevated context or allow the UAC prompt:
+
+```bat
+wgctui.exe install
+```
+
+You can also double-click `install.cmd`.
+
+The installer copies the executable to:
+
+```text
+C:\Program Files\wgctui\wgctui.exe
+```
+
+Then open a **new** terminal and run:
+
+```bat
+wgctui
+```
+
+To remove it:
+
+```bat
+wgctui uninstall
+```
+
+`uninstall` removes the installed binary/PATH entry but keeps your settings in
+`%ProgramData%\wgctui`.
+
+### How Windows support works
+
+- **Reads tunnels from the WireGuard app.** `wgctui` lists tunnels from the official WireGuard for
+  Windows configuration store (`<name>.conf.dpapi`) and manages the same tunnel services the app
+  uses. No manual export is required.
+- **Mirrors the official app state.** Tunnels enabled/disabled from `wgctui` are reflected in the
+  WireGuard app, and vice versa.
+- **Reads encrypted inactive tunnel configs safely.** Inactive tunnel files are DPAPI-encrypted for
+  SYSTEM. `wgctui` uses a short-lived SYSTEM helper (`wgctui sysdump ...`, scheduled task
+  `wgctui-sysdump`, removed immediately after use) to decrypt and redact secrets, then stores only
+  the redacted config in `%ProgramData%\wgctui\cache` (ACL restricted to Administrators/SYSTEM).
+- **UAC relaunch.** If started without Administrator rights, `wgctui` relaunches itself with a UAC
+  prompt (in a new console window). Start your terminal as Administrator to keep it in the same
+  window.
+- **Console glyph fallback.** Windows consoles/fonts may not render some Unicode symbols. On
+  Windows, `wgctui` uses a safe glyph set by default. You can override with:
+  - `WGCTUI_GLYPHS=unicode` (full Unicode/emoji look)
+  - `WGCTUI_GLYPHS=noemoji` (only replace emoji star)
+  - `WGCTUI_GLYPHS=safe` (maximum compatibility)
+
+### Windows notes
+
+- Tunnel names follow WireGuard for Windows rules: up to 32 characters from letters, digits, and
+  `_ = + . -`.
+- If the SYSTEM helper cannot read an inactive tunnel config, live status/details are still shown
+  when the tunnel is active.
+
+## Linux
+
+### Requirements
+
+- Linux
+- `wireguard-tools` (`wg`, `wg-quick`)
+- Root privileges (or run as a normal user and let `wgctui` relaunch via `sudo`)
+- A terminal with true-color support
+- Rust 1.78+ (only for building from source)
+
+### Install (from source)
 
 ```sh
 git clone https://github.com/fir3desert/WgcTUI.git
@@ -52,115 +124,74 @@ cargo build --release
 sudo install -m 755 target/release/wgctui /usr/local/bin/wgctui
 ```
 
-Then run:
+Run:
 
 ```sh
 wgctui
 ```
 
-To try it without installing, run `cargo run --release` from the repository.
+On Linux, tunnels are the `*.conf` files in `/etc/wireguard`. The filename (without `.conf`) is the
+tunnel/interface name used by `wg-quick`.
 
 ## Usage
 
-The screen has four parts:
+The screen is split into:
 
-1. **Header** (one row). The animated `WGC TUI` label, the selected tunnel (`› name`), the number
-   of active tunnels (`2/5 active`) and, at the far right, the GitHub star count.
-2. **Tunnel list** (left column). `●` marks an active tunnel, `○` an inactive one. Active tunnels
-   show their current `↓` / `↑` rates. With favorites, the list is split in two sections:
-   favorites in the upper 20% and all other tunnels below, each scrolling on its own. Every row has
-   the same height, and the number at the top is the count of tunnels in the section you are in.
-   With no favorites, the whole list is used.
-3. **Details panel** (right). Sections `STATUS`, `TRAFFIC`, `PEER n` and `CONFIGURATION` for the
-   selected tunnel. Scroll it with `PgUp` / `PgDn`.
-4. **Status bar** (bottom). A badge (`TUNNELS`, `WORKING`, `OK`, `ERROR` or `SEARCH`), the latest
-   message and the key hints. Hints are dropped from right to left when the terminal is narrow.
+1. **Header**: app label, selected tunnel, active tunnel count, and optional GitHub star count.
+2. **Tunnel list** (left): active/inactive state, rates, favorites section.
+3. **Details panel** (right): status, traffic, peers, and configuration.
+4. **Status bar** (bottom): current state and key hints.
 
-The `Last handshake` value is green when it is under 3 minutes old, yellow when older and red
-when the peer has never completed a handshake.
+Quitting `wgctui` does **not** change tunnel state.
 
-Quitting `wgctui` does **not** change tunnel state: whatever was up stays up.
-
-### Keys
+### Key bindings
 
 **Tunnel list**
 
 | Key | Action |
-|-----|--------|
-| `↑` `↓` / `k` `j` | Move within the current section (wraps around) |
-| `Tab` | Switch between favorites and the other tunnels (returns to the last tunnel used there) |
-| `f` | Add or remove the selected tunnel from the favorites |
-| `g` / `Home` | First tunnel of the current section |
-| `G` / `End` | Last tunnel of the current section |
-| `Enter` / `Space` | Enable or disable the selected tunnel |
+|---|---|
+| `↑` `↓` / `k` `j` | Move selection |
+| `Tab` | Switch between Favorites and Others sections |
+| `f` | Add/remove selected tunnel from favorites |
+| `Enter` / `Space` | Enable/disable selected tunnel |
 | `/` | Search tunnels by name |
-| `PgUp` / `PgDn` | Scroll the details panel |
+| `g` / `Home` | Go to first tunnel in current section |
+| `G` / `End` | Go to last tunnel in current section |
+| `PgUp` / `PgDn` | Scroll details panel |
 | `r` | Refresh now |
-| `Esc` | Open the menu |
+| `Esc` | Open menu |
 | `q` / `Ctrl+C` | Quit |
 
 **Search (`/`)**
 
 | Key | Action |
-|-----|--------|
-| *type* | Filter and jump to the best match |
+|---|---|
+| Type | Filter and jump to best match |
 | `↓` / `Tab` / `Ctrl+N` | Next match |
 | `↑` / `Shift+Tab` / `Ctrl+P` | Previous match |
-| `Backspace` | Delete a character |
-| `Ctrl+U` / `Ctrl+W` | Clear the query / delete the last word |
-| `Enter` | Keep the selected tunnel |
-| `Esc` | Cancel |
+| `Backspace` | Delete character |
+| `Ctrl+U` / `Ctrl+W` | Clear query / delete last word |
+| `Enter` | Keep selected tunnel |
+| `Esc` | Cancel search |
 
-The search matches **tunnel names only**, not the contents of `.conf` files. It is fuzzy: the
-typed letters must appear in order in the name, and matches score higher when letters are
-consecutive or start a word (after `_`, `-`, `.` or a capital letter). The status bar shows the
-match counter (`1/3`, or `no matches`).
-
-**Menu (`Esc`)**
+**Menu / Options**
 
 | Key | Action |
-|-----|--------|
-| `↑` `↓` / `k` `j` | Move between `OPTIONS`, `HELP` and `QUIT` (`OPTIONS` is selected first) |
-| `Enter` / `Space` | Open the selected entry |
-| `Esc` | Close the menu |
-| `q` | Quit |
-
-The large banner needs 26 terminal rows; smaller terminals get a compact menu.
-
-**OPTIONS**
-
-| Key | Action |
-|-----|--------|
-| `↑` `↓` / `k` `j` | Move between settings |
-| `←` `→` / `h` `l` / `Tab` / `Shift+Tab` | Switch tabs |
-| `Enter` / `Space` | Toggle the setting |
-| `+` / `-` | Change the update interval |
-| `Esc` / `q` | Back |
-
-## Options
-
-Options are saved to `/etc/wgctui.conf` as soon as you change them.
-
-**General**
-
-| Setting | Description |
-|---------|-------------|
-| `Update interval` | How often WireGuard status, traffic and graph data are read. Default **1000 ms**, range **100–20000 ms**. Press `+` / `-` (or `Enter` first, then `+` / `-`) to change it in steps of 100 ms up to 1000 ms and 500 ms above that. `Enter` or `Esc` finishes adjusting. |
-| `GitHub stars` | Show or hide the star count in the header. When hidden, `wgctui` makes no network requests at all. |
-
-**Animations** (three independent switches)
-
-| Setting | What it animates | When OFF |
-|---------|------------------|----------|
-| `Header animation` | The upper-left label: one light sweep, then a wave that travels from the left to the right edge over the red gradient and starts again from the left, forever. | Static ` wgctui ` label on a red background. |
-| `Banner animation` | The large banner in the Esc menu. | The finished banner, without animation. |
-| `Menu animation` | The menu entrance (background dims and the menu fades in). | The menu appears immediately. |
-
-The `WORKING` spinners are not controlled by these switches.
+|---|---|
+| `↑` `↓` / `k` `j` | Move |
+| `←` `→` / `h` `l` / `Tab` | Switch tabs (Options) |
+| `Enter` / `Space` | Activate / toggle |
+| `+` / `-` | Adjust update interval |
+| `Esc` / `q` | Back / close |
 
 ## Configuration
 
-`/etc/wgctui.conf` is created on the first change. Defaults:
+Settings are saved automatically when changed.
+
+- **Linux:** `/etc/wgctui.conf`
+- **Windows:** `%ProgramData%\wgctui\wgctui.conf`
+
+Example:
 
 ```ini
 # wgctui
@@ -171,93 +202,62 @@ banner_animation = on
 menu_animation = on
 ```
 
-- Boolean values accept `on` / `off`, `true` / `false`, `yes` / `no` and `1` / `0`.
-- `update_ms` is clamped to 100–20000.
-- The parser is tolerant: malformed lines, unknown keys and unrecognized values are ignored, and
-  missing settings keep their defaults.
-- The legacy key `animations = on|off` still works. It sets all three animations, and any
-  animation key that comes after it overrides it.
+- `update_ms` is clamped to `100..20000`.
+- Boolean values accept `on/off`, `true/false`, `yes/no`, `1/0`.
+- Unknown/malformed lines are ignored.
+- Legacy `animations = on|off` is still supported (sets all animation toggles).
 
-### Files used
+## Files used
 
-| Path | Purpose |
-|------|---------|
-| `/etc/wireguard/*.conf` | Tunnel definitions (read-only; never modified). |
-| `/etc/wgctui.conf` | Saved options. |
-| `/etc/wgctui-favorites.conf` | Favorite tunnels, one name per line (`#` starts a comment). Written when you press `f`. |
-| `/var/cache/wgctui/stars.txt` | Cached star count and the time of the last attempt. |
-
-## Favorites
-
-Press `f` on a tunnel to mark it as a favorite, and again to remove it. You can have any number.
-Favorites are saved immediately to `/etc/wgctui-favorites.conf`:
-
-```
-# wgctui favorites (one tunnel per line)
-home
-work
-```
-
-Names that no longer match a `.conf` are ignored (they stay in the file), duplicates are dropped, and blank lines and
-`#` comments are skipped. The `⭐` marker is an emoji that takes two terminal cells, so it is a bit
-bigger than the header's `★`. If your font does not have it, change `FAV_STAR` (and
-`FAV_STAR_WIDTH` if the new symbol has a different width) in `src/theme.rs`, for example to `"✪"`.
+| Purpose | Linux | Windows |
+|---|---|---|
+| Tunnel definitions (read-only) | `/etc/wireguard/*.conf` | WireGuard app data (`Program Files\WireGuard\Data\Configurations`, `*.conf.dpapi`) |
+| Settings | `/etc/wgctui.conf` | `%ProgramData%\wgctui\wgctui.conf` |
+| Favorites | `/etc/wgctui-favorites.conf` | `%ProgramData%\wgctui\wgctui-favorites.conf` |
+| Star cache | `/var/cache/wgctui/stars.txt` | `%ProgramData%\wgctui\cache\stars.txt` |
+| Redacted config cache (Windows helper) | n/a | `%ProgramData%\wgctui\cache\*.conf` |
 
 ## GitHub stars
 
-The header can show the star count of [fir3desert/WgcTUI](https://github.com/fir3desert/WgcTUI),
-for example `★ 42`. While loading it shows `★ …`, if it cannot be retrieved it shows `★ —`, and
-counts above one thousand are abbreviated (`★ 1.2k`). In very narrow terminals the stars are the
-first thing dropped from the header.
+The header can show the repository star count (for example `★ 42`).
 
-How it works, and why it will not exhaust your GitHub rate limit:
+- Uses the public GitHub repository page first (not the REST API quota by default)
+- Falls back to the API only if needed
+- Caches successful results for 6 hours
+- Backs off for 30 minutes after failures
+- Runs in a background thread with a short timeout
 
-- The count is read **from the repository's public web page**, not from the REST API, so it does
-  not use the API quota (unauthenticated clients get only 60 API requests per hour per IP address,
-  shared with every other tool on that address). The API is used only as a last resort if the
-  page cannot be read.
-- A successful result is cached for **6 hours**. While the cache is fresh, no request is made.
-- After a failed attempt, `wgctui` waits **30 minutes** before trying again, so opening the
-  program repeatedly never turns into a retry loop. The last known value stays on screen.
-- The request runs on a background thread using the system `curl`, with a 6-second timeout, and
-  never blocks the interface.
-
-This is the only network access in the program. Turn it off in `OPTIONS → General → GitHub stars`
-or set `show_stars = off`.
-
-## Performance
-
-The render loop runs fast only while a visible animation is active: about 60 fps for the header's
-initial sweep, the open banner and the menu entrance, and about 30 fps for the header's repeating
-wave. The `WORKING` spinner uses about 12 fps. With all animations off, the loop falls back to
-one frame every 100 ms.
-
-WireGuard data is read on a worker thread at the configured `update_ms`. Reads never pile up: if
-one is still running, the next is not requested until it finishes (or 5 seconds pass).
+Disable it in `Options -> General -> GitHub stars` or set `show_stars = off`.
 
 ## Development
 
 ```sh
-cargo build --release   # binary: target/release/wgctui
-cargo test              # config, key handling, loop cadence, search and screens (TestBackend)
+cargo build --release
+cargo test
+```
 
-# Dump the rendered screens to text for inspection:
+Useful local check (renders screens to text):
+
+```sh
 cargo test dump_screens -- --ignored --nocapture
 ```
 
-Source layout:
+### Source layout
 
-| File | Contents |
-|------|----------|
-| `src/main.rs` | App state, key handling, main loop, refresh scheduling. |
-| `src/wg.rs` | Reading `.conf` files and `wg show all dump`, `wg-quick up/down`, root re-launch. |
-| `src/ui.rs` | Header, tunnel list, details panel and status bar. |
-| `src/menu.rs` | Esc menu, banner, OPTIONS and HELP screens, animations. |
-| `src/finder.rs` | Fuzzy tunnel search. |
-| `src/favorites.rs` | Favorite tunnels and their file. |
-| `src/config.rs` | Loading and saving `/etc/wgctui.conf`. |
-| `src/stars.rs` | GitHub star counter, cache and backoff. |
-| `src/theme.rs` | Color palette and styling helpers, including the favorite marker `FAV_STAR`. |
+| File | Purpose |
+|---|---|
+| `src/main.rs` | App state, input handling, main loop |
+| `src/ui.rs` | Main UI rendering |
+| `src/menu.rs` | Menu / Options / Help screens |
+| `src/wg.rs` | Tunnel discovery, status, enable/disable, privilege handling |
+| `src/sysdump.rs` | Windows SYSTEM helper for decrypting/redacting WireGuard configs |
+| `src/install.rs` | Windows install/uninstall (`PATH` + Program Files copy) |
+| `src/glyphs.rs` | Windows glyph compatibility replacements |
+| `src/config.rs` | Config load/save |
+| `src/favorites.rs` | Favorites persistence |
+| `src/finder.rs` | Fuzzy tunnel search |
+| `src/stars.rs` | GitHub star counter/cache |
+| `src/theme.rs` | Colors and styling |
 
 ## License
 

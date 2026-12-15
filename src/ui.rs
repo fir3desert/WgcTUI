@@ -14,7 +14,7 @@ use crate::{
     App, Kind, Overlay, Section, menu, stars,
     theme::*,
     favorites::VISIBLE_FAVORITES,
-    wg::{self, Tunnel, WG_DIR},
+    wg::{self, Tunnel},
 };
 
 // ---------------------------------------------------------------- formatting
@@ -313,8 +313,9 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(""),
-                Line::from(sp(format!(" No .conf files found in {WG_DIR}"), FG_MUTED)),
-            ]),
+                Line::from(sp(format!(" {}", wg::no_tunnels_message()), FG_MUTED)),
+            ])
+            .wrap(Wrap { trim: false }),
             parts[1],
         );
         return;

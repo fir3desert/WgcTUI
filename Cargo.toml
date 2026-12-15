@@ -4,8 +4,13 @@ version = "0.2.0"
 edition = "2021"
 description = "WireGuard TUI for enabling and disabling multiple tunnels"
 
+[build-dependencies]
+winresource = "0.1"
+
 [dependencies]
 ratatui = "0.29"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [profile.release]

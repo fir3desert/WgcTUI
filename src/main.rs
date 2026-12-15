@@ -3,8 +3,13 @@
 mod config;
 mod favorites;
 mod finder;
+mod glyphs;
+#[cfg(windows)]
+mod install;
 mod menu;
 mod stars;
+#[cfg(windows)]
+mod sysdump;
 mod theme;
 mod ui;
 mod wg;
@@ -27,7 +32,7 @@ use config::{Config, Setting};
 use favorites::{Favorites, Toggled};
 use finder::Finder;
 use stars::Stars;
-use wg::{Msg, Tunnel, WG_DIR};
+use wg::{Msg, Tunnel};
 
 /// A data read is considered stuck after this delay, allowing another read to be requested.
 const REFRESH_STUCK: Duration = Duration::from_secs(5);
@@ -204,7 +209,7 @@ impl App {
             fav_list: ListState::default(),
             others_list: ListState::default(),
             favorites: if cfg!(test) { Favorites::default() } else { Favorites::load() },
-            favorites_path: PathBuf::from(favorites::FAVORITES_PATH),
+            favorites_path: wg::favorites_path(),
             section_memory: [None, None],
             scroll: 0,
             status: String::new(),
@@ -218,7 +223,7 @@ impl App {
             menu_opened: None,
             start: Instant::now(),
             config,
-            config_path: PathBuf::from(config::CONFIG_PATH),
+            config_path: wg::config_path(),
             options_tab: 0,
             options_selected: 0,
             adjusting: false,
@@ -373,7 +378,7 @@ impl App {
         }
 
         if self.tunnels.is_empty() {
-            self.set_status(format!("No .conf files found in {WG_DIR}"), Kind::Err);
+            self.set_status(wg::no_tunnels_message(), Kind::Err);
         }
     }
 
@@ -543,7 +548,7 @@ impl App {
                 self.refresh_since = None;
                 match result {
                     Ok(snap) => self.apply_snapshot(snap),
-                    Err(e) => self.set_status(format!("Could not read {WG_DIR}: {e}"), Kind::Err),
+                    Err(e) => self.set_status(format!("Could not read the tunnels of {}: {e}", wg::source_description()), Kind::Err),
                 }
             }
         }
@@ -798,7 +803,11 @@ impl App {
 
     fn run(mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.quit {
-            terminal.draw(|f| ui::draw(&mut self, f))?;
+            terminal.draw(|f| {
+                ui::draw(&mut self, f);
+                // Windows console: swap symbols its font cannot draw (no-op elsewhere).
+                glyphs::apply(f.buffer_mut());
+            })?;
 
             // Calculate the timeout after drawing: if this key opened the menu, the next frame
             // already runs at 60 fps.
@@ -823,11 +832,42 @@ impl App {
 }
 
 fn main() -> io::Result<()> {
+    // Windows: `wgctui sysdump <file>` is the helper that the app starts as SYSTEM to read the
+    // configurations of the WireGuard app's tunnels (see `sysdump.rs`). It never opens the TUI.
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let [cmd, file] = args.as_slice() {
+            if cmd == "sysdump" {
+                std::process::exit(sysdump::run_helper(std::path::Path::new(file)));
+            }
+        }
+    }
+    // Windows: `wgctui install` / `uninstall` / `help`.
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(action) = install::action(&args) {
+            if action != install::Action::Help {
+                wg::ensure_root();
+            }
+            std::process::exit(install::run(action));
+        }
+    }
     wg::ensure_root();
+    wg::ensure_dirs();
+    #[cfg(windows)]
+    let _ = crossterm_title();
     let mut terminal = ratatui::init();
     let result = App::new().run(&mut terminal);
     ratatui::restore();
     result
+}
+
+/// Window title (the elevated relaunch opens a new console window).
+#[cfg(windows)]
+fn crossterm_title() -> io::Result<()> {
+    ratatui::crossterm::execute!(io::stdout(), ratatui::crossterm::terminal::SetTitle("WGc TUI"))
 }
 
 #[cfg(test)]

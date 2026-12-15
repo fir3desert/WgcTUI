@@ -14,8 +14,9 @@
 //! It can be disabled using the `GitHub stars` option (OPTIONS → General) or `show_stars = off`
 //! in `/etc/wgctui.conf`. If everything fails, the header shows a dash.
 //!
-//! The program always runs as root, so the cache lives in /var/cache and does not depend on
-//! the HOME directory inherited by sudo.
+//! The program always runs elevated, so the cache lives in a system location
+//! (`/var/cache/wgctui` on Linux, `%ProgramData%\wgctui\cache` on Windows) and does not depend
+//! on the user's HOME directory.
 
 use std::{
     fs,
@@ -33,7 +34,6 @@ const CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Minimum wait after a failed attempt before trying again (negative cache).
 const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 /// Cache file format: `"<stars or -> <fetched unix ts> <last attempt unix ts>"`.
-const CACHE_PATH: &str = "/var/cache/wgctui/stars.txt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StarsState {
@@ -66,7 +66,8 @@ impl Stars {
                 receiver: None,
             };
         }
-        let path = Path::new(CACHE_PATH);
+        let path_buf = crate::wg::stars_cache_path();
+        let path = path_buf.as_path();
         let t = now();
         let cache = read_cache(path);
         let stale = cache.and_then(|c| c.stars);
@@ -96,12 +97,13 @@ impl Stars {
             },
         );
         let (sender, receiver) = mpsc::channel();
+        let thread_path = path_buf.clone();
         thread::spawn(move || {
             let count = fetch_count(REPO);
             if let Some(count) = count {
                 let now = now();
                 write_cache(
-                    Path::new(CACHE_PATH),
+                    &thread_path,
                     Cache {
                         stars: Some(count),
                         fetched: now,
@@ -220,6 +222,9 @@ fn fetch_count(repo: &str) -> Option<u64> {
 
 fn fetch_url(url: &str, is_api: bool) -> Option<String> {
     let mut command = Command::new("curl");
+    // Windows (schannel): do not fail when the revocation server cannot be reached.
+    #[cfg(windows)]
+    command.arg("--ssl-no-revoke");
     command.args(["--silent", "--fail", "--location", "--max-time", "6"]);
     if is_api {
         command.args(["--header", "Accept: application/vnd.github+json"]);

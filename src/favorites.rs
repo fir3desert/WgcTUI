@@ -1,12 +1,12 @@
 //! Favorite tunnels (key `f`), shown in the upper 20% of the list.
 //!
 //! Any number of tunnels can be favorites; the top section shows `VISIBLE_FAVORITES` of them at a
-//! time and scrolls for the rest. Like the rest of the settings they live in /etc (the program always runs as root), in
-//! `/etc/wgctui-favorites.conf`: one tunnel name per line, `#` for comments.
+//! time and scrolls for the rest. Like the rest of the settings they live in a system location (the program always runs
+//! elevated): `/etc/wgctui-favorites.conf` on Linux, `%ProgramData%\wgctui\wgctui-favorites.conf`
+//! on Windows. One tunnel name per line, `#` for comments.
 
 use std::{fs, io, path::Path};
 
-pub const FAVORITES_PATH: &str = "/etc/wgctui-favorites.conf";
 /// How many favorites the top section shows at once (it scrolls if there are more).
 pub const VISIBLE_FAVORITES: usize = 3;
 
@@ -24,7 +24,7 @@ pub enum Toggled {
 
 impl Favorites {
     pub fn load() -> Self {
-        Self::load_from(FAVORITES_PATH)
+        Self::load_from(crate::wg::favorites_path())
     }
 
     pub fn load_from(path: impl AsRef<Path>) -> Self {
